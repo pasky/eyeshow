@@ -14,6 +14,9 @@
 #include "freertos/task.h"
 #include "freertos/queue.h"
 #include "driver/i2s_std.h"
+#include "esp_random.h"
+#include "esp_timer.h"
+#include "bootloader_random.h"
 
 // ============================================================================
 // .adp Container Format (16-byte little-endian header + IMA-ADPCM blocks)
@@ -74,9 +77,11 @@ static volatile uint8_t s_eq_peak_high = 0;
 static QueueHandle_t s_play_queue = NULL;
 
 // Auto-discovered clip pools from LittleFS
-static char s_voice_paths[MAX_CLIPS][MAX_PATH_LEN];
-static int  s_voice_count = 0;
-static int  s_last_voice  = -1;
+static char    s_voice_paths[MAX_CLIPS][MAX_PATH_LEN];
+static uint8_t s_voice_order[MAX_CLIPS];
+static int     s_voice_count = 0;
+static int     s_voice_pos   = 0;
+static int     s_last_voice  = -1;
 
 static char s_surge_paths[MAX_CLIPS][MAX_PATH_LEN];
 static int  s_surge_count = 0;
@@ -85,11 +90,48 @@ static int  s_last_surge  = -1;
 static bool s_has_boot    = false;
 
 static uint32_t s_audio_rng = 0x56414450u;
+static void seed_audio_rng(void) {
+    // Enable ESP32-C6 hardware thermal/SAR-ADC entropy source (works even with Wi-Fi/BLE off!)
+    bootloader_random_enable();
+    uint32_t seed = 0x56414450u ^ (uint32_t)esp_timer_get_time();
+    for (int i = 0; i < 8; i++) {
+        seed ^= esp_random();
+        seed = (seed << 7) | (seed >> 25);
+        delayMicroseconds(50);
+    }
+    bootloader_random_disable();
+    s_audio_rng = (seed != 0) ? seed : 0x56414450u;
+}
+
 static inline uint32_t audio_rand(void) {
+    // Mix in live timer + hardware RNG on every draw so repeats never lock into a fixed boot sequence
+    s_audio_rng ^= esp_random() ^ (uint32_t)esp_timer_get_time();
     s_audio_rng ^= s_audio_rng << 13;
     s_audio_rng ^= s_audio_rng >> 17;
     s_audio_rng ^= s_audio_rng << 5;
     return s_audio_rng;
+}
+
+static void shuffle_voice_bag(void) {
+    if (s_voice_count <= 0) return;
+    for (int i = 0; i < s_voice_count; i++) {
+        s_voice_order[i] = (uint8_t)i;
+    }
+    // Fisher-Yates shuffle: plays EVERY voice line once before any line can repeat!
+    for (int i = s_voice_count - 1; i > 0; i--) {
+        int j = (int)(audio_rand() % (uint32_t)(i + 1));
+        uint8_t tmp = s_voice_order[i];
+        s_voice_order[i] = s_voice_order[j];
+        s_voice_order[j] = tmp;
+    }
+    // Avoid immediate back-to-back repeat across bag reshuffle boundary
+    if (s_voice_count > 1 && (int)s_voice_order[0] == s_last_voice) {
+        int swap_i = 1 + (int)(audio_rand() % (uint32_t)(s_voice_count - 1));
+        uint8_t tmp = s_voice_order[0];
+        s_voice_order[0] = s_voice_order[swap_i];
+        s_voice_order[swap_i] = tmp;
+    }
+    s_voice_pos = 0;
 }
 
 // ============================================================================
@@ -480,6 +522,10 @@ static void scan_audio_partition(void) {
                 snprintf(full, sizeof(full), "/%s", base);
                 if (strcasecmp(base, "boot.adp") == 0) {
                     s_has_boot = true;
+                    // Also include boot quote in the shuffled voice pool!
+                    if (s_voice_count < MAX_CLIPS) {
+                        strcpy(s_voice_paths[s_voice_count++], full);
+                    }
                 } else if (starts_with_ci(base, "surge")) {
                     if (s_surge_count < MAX_CLIPS) {
                         strcpy(s_surge_paths[s_surge_count++], full);
@@ -500,9 +546,13 @@ static void scan_audio_partition(void) {
                   (unsigned)(LittleFS.usedBytes() / 1024),
                   (unsigned)(LittleFS.totalBytes() / 1024),
                   s_voice_count, s_surge_count, s_has_boot ? 1 : 0);
+
+    shuffle_voice_bag();
 }
 
 bool audio_velkoz_init(void) {
+    seed_audio_rng();
+
     // 1. Mount dedicated 13.5 MB LittleFS audio partition (do NOT auto-format on fail so we spot flash issues cleanly)
     if (LittleFS.begin(false, "/littlefs", 4, "spiffs")) {
         s_fs_ready = true;
@@ -554,6 +604,14 @@ bool audio_velkoz_play_file(const char *path) {
 
 bool audio_velkoz_play_boot(void) {
     if (!s_has_boot) return false;
+    // Avoid immediately repeating /boot.adp on the first voice tap after boot
+    if (s_voice_count > 1 && s_voice_pos == 0 && strcasecmp(s_voice_paths[s_voice_order[0]], "/boot.adp") == 0) {
+        int swap_i = 1 + (int)(audio_rand() % (uint32_t)(s_voice_count - 1));
+        uint8_t tmp = s_voice_order[0];
+        s_voice_order[0] = s_voice_order[swap_i];
+        s_voice_order[swap_i] = tmp;
+    }
+    Serial.println("[audio] Playing /boot.adp (boot)");
     return audio_velkoz_play_file("/boot.adp");
 }
 
@@ -569,11 +627,12 @@ bool audio_velkoz_play_surge(void) {
 
 bool audio_velkoz_play_voice(void) {
     if (s_voice_count <= 0) return false;
-    int idx = (int)(audio_rand() % (uint32_t)s_voice_count);
-    if (s_voice_count > 1 && idx == s_last_voice) {
-        idx = (idx + 1) % s_voice_count;
+    if (s_voice_pos >= s_voice_count) {
+        shuffle_voice_bag();
     }
+    int idx = (int)s_voice_order[s_voice_pos++];
     s_last_voice = idx;
+    Serial.printf("[audio] Playing %s (%d/%d)\n", s_voice_paths[idx], s_voice_pos, s_voice_count);
     return audio_velkoz_play_file(s_voice_paths[idx]);
 }
 
