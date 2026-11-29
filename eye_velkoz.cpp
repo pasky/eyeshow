@@ -108,12 +108,23 @@ typedef struct {
 
     // Periodic "Life Form Disintegration Ray" Surge envelope
     bool     surge_active;
+    bool     surge_started_event;
     float    surge_t;
     float    charge_val;
     float    burst_val;
     float    bolt_val;
     uint32_t next_surge_ms;
     uint32_t next_bolt_ms;
+
+    // Real-time 3-band voice equalizer modulation (0..1)
+    float    audio_bass_in;
+    float    audio_mid_in;
+    float    audio_high_in;
+    float    eq_bass;
+    float    eq_mid;
+    float    eq_high;
+    float    eq_high_prev;
+    uint32_t next_voice_bolt_ms;
 
     uint8_t  out_brightness;
 
@@ -129,7 +140,8 @@ typedef struct {
     int ray_pulse_b;        // Secondary out-of-phase needle shimmer (fixed 256)
     int burst_i;            // 0..255 starburst intensity
     int charge_i;           // 0..255 pre-burst charge intensity
-    int base_boost;         // Breathing & surge luminance lift
+    int voice_i;            // 0..255 real-time voice equalizer glow
+    int base_boost;         // Breathing, voice & surge luminance lift
 
     // Projected 2D screen center of the pupil for the straight optical anamorphic lens flare!
     int pupil_scr_x;
@@ -555,6 +567,7 @@ static void rebuild_slit_lut(int slit_len, int half_w_fp8, int burst_i) {
 static void start_surge(void) {
     if (!s_eye.surge_active) {
         s_eye.surge_active = true;
+        s_eye.surge_started_event = true;
         s_eye.surge_t = 0.0f;
         spawn_surface_bolt(1.0f);
         spawn_surface_bolt(0.85f);
@@ -598,6 +611,18 @@ VelkozMode eye_velkoz_get_mode(void) {
 
 void eye_velkoz_trigger_surge(void) {
     start_surge();
+}
+
+bool eye_velkoz_consume_surge_started(void) {
+    bool ev = s_eye.surge_started_event;
+    s_eye.surge_started_event = false;
+    return ev;
+}
+
+void eye_velkoz_set_audio_levels(uint8_t bass, uint8_t mid, uint8_t high) {
+    s_eye.audio_bass_in = (float)bass * (1.0f / 255.0f);
+    s_eye.audio_mid_in  = (float)mid  * (1.0f / 255.0f);
+    s_eye.audio_high_in = (float)high * (1.0f / 255.0f);
 }
 
 uint8_t eye_velkoz_get_brightness(void) {
@@ -737,11 +762,31 @@ void eye_velkoz_update(uint32_t dt_ms, uint32_t now_ms, const TouchPoint *touch)
         }
     }
 
+    // 4b. Real-time 3-band Voice Equalizer ballistics (instant syllable attack, snappy release)
+    auto follow_eq = [&](float cur, float target) -> float {
+        float rate = (target > cur) ? 34.0f : 11.5f;
+        float step = fminf(1.0f, dt * rate);
+        float next = cur + (target - cur) * step;
+        return (next < 0.008f) ? 0.0f : next;
+    };
+    s_eye.eq_high_prev = s_eye.eq_high;
+    s_eye.eq_bass = follow_eq(s_eye.eq_bass, s_eye.audio_bass_in);
+    s_eye.eq_mid  = follow_eq(s_eye.eq_mid,  s_eye.audio_mid_in);
+    s_eye.eq_high = follow_eq(s_eye.eq_high, s_eye.audio_high_in);
+
+    float voice_env = fminf(1.0f, s_eye.eq_mid * 0.65f + s_eye.eq_bass * 0.35f + s_eye.eq_high * 0.20f);
+
+    // Sharp vocal consonant / Void static peaks spark an electric surface tendril across the glass!
+    if ((s_eye.eq_high - s_eye.eq_high_prev) > 0.24f && s_eye.eq_high > 0.45f && now_ms >= s_eye.next_voice_bolt_ms) {
+        spawn_surface_bolt(0.55f + 0.40f * s_eye.eq_high);
+        s_eye.next_voice_bolt_ms = now_ms + 280;
+    }
+
     // 5. Breathing, silky internal plasma drift, and radial ray shimmer (NO conveyor-belt marching!)
     s_eye.breathe_phase = fmodf(s_eye.breathe_phase + dt * 1.10f, 6.2831853f);
     float breath = sinf(s_eye.breathe_phase);
 
-    float flow_speed = 1.0f + s_eye.charge_val * 1.6f + s_eye.burst_val * 2.8f;
+    float flow_speed = 1.0f + s_eye.charge_val * 1.6f + s_eye.burst_val * 2.8f + voice_env * 1.4f;
     s_eye.plasma_t += dt * flow_speed;
 
     float desired_w = s_eye.target_pupil_w
@@ -752,15 +797,21 @@ void eye_velkoz_update(uint32_t dt_ms, uint32_t now_ms, const TouchPoint *touch)
     if (desired_w > 36.0f) desired_w = 36.0f;
     s_eye.pupil_w += (desired_w - s_eye.pupil_w) * fminf(1.0f, dt * 10.0f);
 
+    // Add direct instant-attack vocal syllable expansion onto the vertical almond slit!
+    float eff_pupil_w = s_eye.pupil_w + 9.5f * s_eye.eq_mid + 2.5f * s_eye.eq_bass;
+    if (eff_pupil_w > 38.0f) eff_pupil_w = 38.0f;
+
     s_eye.burst_i  = clamp_u8((int)(s_eye.burst_val * 255.0f + 0.5f));
     s_eye.charge_i = clamp_u8((int)(s_eye.charge_val * 255.0f + 0.5f));
+    s_eye.voice_i  = clamp_u8((int)(voice_env * 255.0f + 0.5f));
 
-    int slit_len = (int)(94.0f + 2.5f * breath + 16.0f * s_eye.burst_val + 0.5f);
+    int slit_len = (int)(94.0f + 2.5f * breath + 16.0f * s_eye.burst_val + 11.0f * s_eye.eq_bass + 0.5f);
     s_eye.slit_len = slit_len;
-    rebuild_slit_lut(slit_len, (int)(s_eye.pupil_w * 256.0f + 0.5f), s_eye.burst_i);
+    rebuild_slit_lut(slit_len, (int)(eff_pupil_w * 256.0f + 0.5f), s_eye.burst_i);
 
-    // 6. Hardware AMOLED brightness envelope
-    float brig = 154.0f + 8.0f * breath + 32.0f * s_eye.charge_val + 101.0f * s_eye.burst_val + 20.0f * s_eye.bolt_val;
+    // 6. Hardware AMOLED brightness envelope (pulses physically with Vel'Koz's voice!)
+    float brig = 154.0f + 8.0f * breath + 32.0f * s_eye.charge_val + 101.0f * s_eye.burst_val
+               + 20.0f * s_eye.bolt_val + 56.0f * voice_env;
     if (brig > 255.0f) brig = 255.0f;
     if (brig < 130.0f) brig = 130.0f;
     s_eye.out_brightness = (uint8_t)(brig + 0.5f);
@@ -785,20 +836,27 @@ void eye_velkoz_update(uint32_t dt_ms, uint32_t now_ms, const TouchPoint *touch)
     s_eye.d1x_px = ((int)(s_eye.plasma_t * 10.0f)) & 255;
     s_eye.d1y_px = ((int)(s_eye.plasma_t * 13.0f)) & 255;
 
-    // Smooth radial ray breathing (two out-of-phase families shimmer organically in length!)
-    float pa = 0.90f + 0.24f * sinf(s_eye.plasma_t * 3.1f) + 0.85f * s_eye.burst_val;
-    float pb = 0.82f + 0.28f * sinf(s_eye.plasma_t * 4.7f + 2.1f) + 0.80f * s_eye.burst_val;
+    // 360-degree Radial Corona Equalizer Plumes:
+    //   - Primary plumes pump strongly with deep bass/vowels
+    //   - Secondary out-of-phase plumes shimmer rapidly with vocal highs/consonants
+    float pa = 0.90f + 0.24f * sinf(s_eye.plasma_t * 3.1f) + 0.85f * s_eye.burst_val
+             + 1.15f * s_eye.eq_bass + 0.35f * s_eye.eq_mid;
+    float pb = 0.82f + 0.28f * sinf(s_eye.plasma_t * 4.7f + 2.1f) + 0.80f * s_eye.burst_val
+             + 1.25f * s_eye.eq_high + 0.45f * s_eye.eq_mid;
     s_eye.ray_pulse_a = (int)(pa * 256.0f);
     s_eye.ray_pulse_b = (int)(pb * 256.0f);
 
     // Straight camera-space optical anamorphic lens flare:
-    // Crisp delicate optical glint at rest (6px half-height), erupts into blazing laser on burst!
-    s_eye.flare_half_h  = 6 + ((s_eye.burst_i * 18) >> 8);
-    s_eye.flare_gain    = 74 + ((s_eye.charge_i * 50) >> 8) + ((s_eye.burst_i * 181) >> 8);
+    // Acts as a sleek horizontal sci-fi vocalizer streak while speaking & erupts on burst!
+    int voice_flare_i = clamp_u8((int)((s_eye.eq_mid * 0.55f + s_eye.eq_high * 0.65f) * 255.0f + 0.5f));
+    s_eye.flare_half_h  = 6 + ((s_eye.burst_i * 18) >> 8) + ((s_eye.voice_i * 6) >> 8);
+    s_eye.flare_gain    = 74 + ((s_eye.charge_i * 50) >> 8) + ((s_eye.burst_i * 181) >> 8)
+                        + ((voice_flare_i * 135) >> 8);
     if (s_eye.flare_gain > 255) s_eye.flare_gain = 255;
-    s_eye.flare_x_shift = (s_eye.burst_i > 72) ? 2 : 1;
+    s_eye.flare_x_shift = (s_eye.burst_i > 72 || s_eye.voice_i > 120) ? 2 : 1;
 
-    s_eye.base_boost = (int)(4.0f * breath + 16.0f * s_eye.charge_val + 64.0f * s_eye.burst_val) >> 1;
+    s_eye.base_boost = (int)(4.0f * breath + 16.0f * s_eye.charge_val
+                           + 64.0f * s_eye.burst_val + 26.0f * voice_env) >> 1;
 }
 
 // Soft glowing electric tendril rasterizer clipped to the current DMA strip!
@@ -876,7 +934,11 @@ void IRAM_ATTR __attribute__((optimize("O3"))) eye_velkoz_render_strip(
     const int ray_pa     = s_eye.ray_pulse_a;
     const int ray_pb     = s_eye.ray_pulse_b;
     const int burst_i    = s_eye.burst_i;
+    const int voice_i    = s_eye.voice_i;
     const int base_boost = s_eye.base_boost;
+    const int core_boost = (burst_i * 155 + voice_i * 120) >> 8;
+    const int min_core_v = 54 + ((burst_i * 185 + voice_i * 115) >> 8);
+    const int max_ray_v  = 68 + ((burst_i * 72 + voice_i * 72) >> 8);
 
     const int psx        = s_eye.pupil_scr_x;
     const int psy        = s_eye.pupil_scr_y;
@@ -981,9 +1043,8 @@ void IRAM_ATTR __attribute__((optimize("O3"))) eye_velkoz_render_strip(
                 if (depth_in <= 4) {
                     lum = 255;
                 } else {
-                    int core = 255 - (depth_in - 4) * 18 + ((burst_i * 155) >> 8);
-                    int min_core = 54 + ((burst_i * 185) >> 8);
-                    if (core < min_core) core = min_core;
+                    int core = 255 - (depth_in - 4) * 18 + core_boost;
+                    if (core < min_core_v) core = min_core_v;
                     core += (cld - 128) >> 4;
                     lum = core;
                 }
@@ -1012,18 +1073,17 @@ void IRAM_ATTR __attribute__((optimize("O3"))) eye_velkoz_render_strip(
                     if (sx < 0) ang = 127 - ang;
                     if (sy < 0) ang = 255 - ang;
 
-                    // Combined soft angular plume strength (0..255)
+                    // Combined soft angular plume strength (0..360 when voice or burst peaks!)
                     int plume = (((int)ray_a_lut[ang] * ray_pa) + ((int)ray_b_lut[ang] * ray_pb)) >> 9;
-                    if (plume > 280) plume = 280;
+                    if (plume > 360) plume = 360;
 
-                    // Soft radial reach ~26..48px at rest (wider on burst), feathered cubically to 0!
-                    int reach = 14 + (plume >> 3); // 14..49 px (up to ~64 on burst)
+                    // Soft radial reach ~26..48px at rest, pulsing outward up to ~59px with voice EQ!
+                    int reach = 14 + (plume >> 3);
                     if (d_slit < reach) {
                         int rem = reach - d_slit;
                         // Gentle velvety glow — bright orchid-white near slit, melting into magenta mist!
-                        int max_ray = 68 + ((burst_i * 72) >> 8);
                         ray_add = (rem * rem) >> 4;
-                        if (ray_add > max_ray) ray_add = max_ray;
+                        if (ray_add > max_ray_v) ray_add = max_ray_v;
                     }
                 }
 

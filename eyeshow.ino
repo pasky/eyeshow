@@ -8,6 +8,9 @@
 #include "eye_viktor.h"
 #elif EYE_TARGET_VELKOZ
 #include "eye_velkoz.h"
+#if BOARD_HAS_AUDIO
+#include "audio_velkoz.h"
+#endif
 #endif
 
 static bool     s_boot_btn_prev = true;
@@ -35,6 +38,11 @@ static const char *mode_name(ViktorMode m) {
     }
 }
 #elif EYE_TARGET_VELKOZ
+static constexpr uint32_t VOICE_IDLE_MIN_MS  = 8UL * 60UL * 1000UL;  // 8..12 min (~10 min avg)
+static constexpr uint32_t VOICE_IDLE_SPAN_MS = 4UL * 60UL * 1000UL;
+static bool     s_vk_touch_prev = false;
+static uint32_t s_next_voice_ms = 10UL * 60UL * 1000UL;
+
 static const char *mode_name(VelkozMode m) {
     switch (m) {
         case VELKOZ_MODE_SCANNING: return "scanning";
@@ -80,6 +88,11 @@ void setup() {
                   mode_name(eye_viktor_get_mode()), sync_get_mac_str());
 #elif EYE_TARGET_VELKOZ
     eye_velkoz_init();
+#if BOARD_HAS_AUDIO
+    audio_velkoz_init();
+    audio_velkoz_set_volume(88);
+    audio_velkoz_play_boot();
+#endif
 
     s_last_brig = eye_velkoz_get_brightness();
     display_set_brightness(s_last_brig);
@@ -212,8 +225,29 @@ void loop() {
     TouchPoint tp;
     touch_read(&tp);
 
-    // 3. Advance 3D Void eye simulation
+    // 3. Feed real-time 3-band voice equalizer levels & advance 3D Void eye simulation
+#if BOARD_HAS_AUDIO
+    AudioLevels lv;
+    audio_velkoz_get_levels(&lv);
+    eye_velkoz_set_audio_levels(lv.bass, lv.mid, lv.high);
+#endif
     eye_velkoz_update(dt, now, &tp);
+
+#if BOARD_HAS_AUDIO
+    // Trigger random Vel'Koz voice lines on tap and periodically (eye flares stay silent)
+    bool fresh_tap = (tp.pressed && !s_vk_touch_prev);
+    s_vk_touch_prev = tp.pressed;
+
+    eye_velkoz_consume_surge_started();
+    if (fresh_tap) {
+        audio_velkoz_play_voice();
+        s_next_voice_ms = now + VOICE_IDLE_MIN_MS + (esp_random() % VOICE_IDLE_SPAN_MS);
+    } else if ((int32_t)(now - s_next_voice_ms) >= 0 && !audio_velkoz_is_playing()) {
+        // Occasional autonomous Vel'Koz quote (~every 10 minutes)
+        audio_velkoz_play_voice();
+        s_next_voice_ms = now + VOICE_IDLE_MIN_MS + (esp_random() % VOICE_IDLE_SPAN_MS);
+    }
+#endif
 
     // 4. Apply smooth AMOLED brightness & stream frame via double-buffered QSPI DMA
     uint8_t brig = eye_velkoz_get_brightness();

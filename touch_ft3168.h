@@ -11,3 +11,8 @@ typedef struct {
 
 bool touch_init(void);
 bool touch_read(TouchPoint *out);
+
+// Thread-safe I2C bus lock & TCA9554 speaker PA control (shared with ES8311 audio)
+void i2c_bus_lock(void);
+void i2c_bus_unlock(void);
+void board_set_speaker_pa(bool enable);

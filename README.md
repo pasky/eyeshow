@@ -30,7 +30,8 @@ Verified directly against `waveshareteam/ESP32-C6-Touch-AMOLED-1.43`:
   - **`x_gap = 0x06`** (6-pixel column offset), **even 2-pixel alignment** required for draw windows, and **big-endian RGB565**.
   - Direct 1:1 coordinates (`466×466`) using double-buffered 26-row DMA strips (`PANEL_STRIP_H = 26`, 17×26 + 24, ~48.5 KB DMA RAM).
 - **Touch**: FocalTech `FT6146` on I2C (`SDA=18, SCL=8, addr=0x38`).
-- **Battery Power Latch**: `TCA9554` I/O expander (`addr=0x20`, pin `P6` driven `HIGH` on boot) keeps the board powered when running on a Li-Ion battery.
+- **Battery & Speaker Power**: `TCA9554` I/O expander (`addr=0x20`): `P6=HIGH` latches Li-Ion battery power ON; `P7=HIGH` enables the onboard speaker PA amplifier (auto-disabled when idle to eliminate hiss & save battery).
+- **Audio**: `ES8311` DAC (`I2C 0x18`) over I2S (`MCLK=19, BCLK=21, WS=22, DOUT=23, DIN=20`) driving the `-B` case's **1217 8Ω 2W cavity speaker** with 4-bit block-framed **IMA-ADPCM (`.adp`)** streamed from a dedicated **13.5 MB LittleFS partition** (`0x310000` in `partitions.csv` — persists across firmware reflashes!).
 
 ---
 
@@ -46,7 +47,10 @@ Verified directly against `waveshareteam/ESP32-C6-Touch-AMOLED-1.43`:
 | `sync_espnow.{h,cpp}` | Zero-config ESP-NOW broadcast sync (channel 1). Higher MAC auto-elects `LEADER`; auto-failover after 1.5 s; Follower forwards touch & BOOT presses to Leader |
 | `eye_viktor.{h,cpp}` | Evolved Viktor orb: 3D spherical refraction, vortex-warped true-gold swirl, blue-dominant opalescence, metaball Arcane Anomaly corruption, seamless amber halo, calm (~50%) → periodic smooth 2× blaze (50/50 normal vs blinding solar-yellow overdrive) |
 | `eye_velkoz.{h,cpp}` | Vel'Koz Void eye (466×466 round): exact 3D geodesic spherical projection, smoky dark-core almond slit with soft feathered 360° radial corona plumes, backlit hot-magenta Fresnel glass dome, curved 3D procedural surface lightning tendrils, and razor-thin camera-space optical anamorphic flare erupting into a Life Form Disintegration Ray starburst |
-| `Makefile` | Multi-target build (`viktor` / `velkoz`), single-board flash, multi-board `flash-all`, serial monitor |
+| `audio_velkoz.{h,cpp}` | Non-blocking ES8311 I2S DMA + 4-bit IMA-ADPCM (`.adp`) audio player streaming from the dedicated 13.5 MB LittleFS flash partition (`0x310000`) |
+| `partitions.csv` | Custom 16 MB flash partition table (`3 MB app0` + `13.5 MB LittleFS` audio bank) |
+| `tools/encode_adpcm.py` | Converts `.wav`/`.mp3`/`.m4a`/`.ogg`/`.flac` clips into normalized 24 kHz mono IMA-ADPCM `.adp` files (plus built-in Void SFX demo synthesizer) |
+| `Makefile` | Multi-target build (`viktor` / `velkoz`), independent audio partition flashing (`flash-velkoz-audio`), multi-board `flash-all`, serial monitor |
 
 ---
 
@@ -55,19 +59,20 @@ Verified directly against `waveshareteam/ESP32-C6-Touch-AMOLED-1.43`:
 Toolchain installed on this Mac: `arduino-cli` (Homebrew) + `esp32:esp32@4.0.0` core (`esp32:esp32:esp32c6`).
 
 ```sh
-make build-velkoz                             # compile Vel'Koz (1.43-B) to /tmp/eyeshow-build-velkoz
-make flash-velkoz PORT=/dev/cu.usbmodem1101   # build + flash Vel'Koz 1.43-B
-make build-viktor                             # compile Viktor (1.64) to /tmp/eyeshow-build-viktor
-make flash-viktor PORT=/dev/cu.usbmodem3      # build + flash single Viktor 1.64
-make flash-all TARGET=viktor                  # flash every connected Viktor board
-make monitor PORT=/dev/cu.usbmodem1101
+make build-velkoz                                   # compile Vel'Koz (1.43-B) to /tmp/eyeshow-build-velkoz
+make flash-velkoz PORT=/dev/cu.usbmodem101          # flash firmware ONLY (preserves 13.5 MB audio partition!)
+make flash-velkoz-audio PORT=/dev/cu.usbmodem101    # encode audio_src/velkoz/* -> IMA-ADPCM & flash ONLY 0x310000
+make build-viktor                                   # compile Viktor (1.64) to /tmp/eyeshow-build-viktor
+make flash-viktor PORT=/dev/cu.usbmodem3            # build + flash single Viktor 1.64
+make flash-all TARGET=viktor                        # flash every connected Viktor board
+make monitor PORT=/dev/cu.usbmodem101
 ```
 
 Notes:
-- FQBN: `esp32:esp32:esp32c6:CDCOnBoot=cdc,FlashSize=16M,CPUFreq=160` (`CDCOnBoot=cdc` is required for USB Serial/JTAG output).
-- Current Viktor sketch uses ~1.13 MB (86%) of the default 1.3 MB app slot; Vel'Koz uses ~358 KB (27%, no Wi-Fi/ESP-NOW). When adding BLE (NimBLE) later, add `PartitionScheme=app3M_fat9M_16MB` (or `huge_app`) to `FQBN`.
+- FQBN: `esp32:esp32:esp32c6:CDCOnBoot=cdc,FlashSize=16M,PartitionScheme=custom,CPUFreq=160` (`CDCOnBoot=cdc` is required for USB Serial/JTAG output; `PartitionScheme=custom` loads `partitions.csv`).
+- Drop Vel'Koz voice lines into `audio_src/velkoz/` (`boot.*` for startup, `voice_*.*` or any other name for random tap/periodic voice lines; eye flares stay silent) and run `make flash-velkoz-audio PORT=...`. At 24 kHz IMA-ADPCM (`12 KB/s`), the 13.5 MB partition holds **~19 minutes** (~250+ clips).
 - Controls on Viktor firmware: **BOOT button** cycles gaze mode (`subtle-gaze` → `centered` → `active-gaze`) across both synced eyes; **Touch / Drag** steers gaze and triggers a synced 2× blaze.
-- Controls on Vel'Koz firmware: **BOOT button** cycles gaze mode (`scanning` → `centered` → `frenzy`); **Touch / Drag** locks Vel'Koz's 3D gaze onto your finger and triggers a **Life Form Disintegration Ray** starburst surge.
+- Controls on Vel'Koz firmware: **BOOT button** cycles gaze mode (`scanning` → `centered` → `frenzy`); **Touch / Drag** locks Vel'Koz's 3D gaze onto your finger, triggers a **Life Form Disintegration Ray** starburst surge, and plays a random voice line (idle quotes play every ~8–12 min). While speaking, a real-time **3-band voice equalizer** pulses the almond slit, 360° radial corona plumes, horizontal optical streak, AMOLED brightness, and electric surface tendrils in sync with the speaker.
 
 ## Git Milestones
 
@@ -76,3 +81,4 @@ Notes:
 - `v3-espnow-sync` — Zero-config ESP-NOW Leader/Follower auto-sync & bidirectional touch/BOOT forwarding
 - `v4-solar-overdrive` — Occasional blinding solar-yellow overdrive blaze synced over ESP-NOW (tuned to 50/50)
 - `v5-velkoz-void-eye` — Vel'Koz 3D geodesic Void eye on Waveshare ESP32-C6-Touch-AMOLED-1.43-B (466×466 round, TCA9554 battery latch, soft radial corona, procedural curved 3D lightning, optical anamorphic Disintegration burst)
+- `v6-velkoz-audio` — Full 16 MB Flash layout (`3 MB app0` + independent `13.5 MB` LittleFS audio partition), ES8311 I2S IMA-ADPCM (`.adp`) voice player with automatic TCA9554 PA gating, and real-time 3-band voice-reactive equalizer eye pulsing

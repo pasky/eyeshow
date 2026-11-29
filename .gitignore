@@ -2,3 +2,9 @@
 .build/
 *.bin
 *.elf
+audio_src/**/*.ogg
+audio_src/**/*.mp3
+audio_src/**/*.wav
+audio_src/**/*.m4a
+audio_src/**/*.flac
+audio_src/**/*.adp

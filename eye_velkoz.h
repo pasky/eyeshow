@@ -15,6 +15,8 @@ void eye_velkoz_init(void);
 void eye_velkoz_set_mode(VelkozMode mode);
 VelkozMode eye_velkoz_get_mode(void);
 void eye_velkoz_trigger_surge(void);
+bool eye_velkoz_consume_surge_started(void);
+void eye_velkoz_set_audio_levels(uint8_t bass, uint8_t mid, uint8_t high);
 uint8_t eye_velkoz_get_brightness(void);
 
 void eye_velkoz_update(uint32_t dt_ms, uint32_t now_ms, const TouchPoint *touch);

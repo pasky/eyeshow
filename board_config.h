@@ -67,6 +67,7 @@
 // Onboard BOOT button (active LOW)
 #define PIN_BOOT_BTN        9
 #define BOARD_HAS_TCA9554_PWR 0
+#define BOARD_HAS_AUDIO       0
 
 #elif BOARD_WAVESHARE_C6_AMOLED_1_43B
 
@@ -101,10 +102,22 @@
 // Onboard BOOT button (active LOW)
 #define PIN_BOOT_BTN        9
 
-// TCA9554 I/O expander battery power-hold latch (addr 0x20, P6 = HIGH keeps battery power on)
+// TCA9554 I/O expander (addr 0x20):
+//   P6 = HIGH latches Li-Ion battery power ON
+//   P7 = HIGH enables onboard speaker PA amplifier
 #define BOARD_HAS_TCA9554_PWR 1
 #define TCA9554_I2C_ADDR      0x20
 #define TCA9554_PWR_BIT       (1u << 6)
+#define TCA9554_PA_BIT        (1u << 7)
+
+// Onboard ES8311 audio codec + I2S speaker output (verified from waveshareteam/ESP32-C6-Touch-AMOLED-1.43)
+#define BOARD_HAS_AUDIO       1
+#define ES8311_I2C_ADDR       0x18
+#define PIN_I2S_MCLK          19
+#define PIN_I2S_BCLK          21
+#define PIN_I2S_WS            22
+#define PIN_I2S_DOUT          23
+#define PIN_I2S_DIN           20
 
 #else
 #error "No valid Waveshare AMOLED board selected in board_config.h"
