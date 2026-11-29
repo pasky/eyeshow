@@ -415,8 +415,8 @@ static void start_swell(void) {
     if (!s_eye.swell_active) {
         s_eye.swell_active = true;
         s_eye.swell_t = 0.0f;
-        // ~38% of blazes go into blinding solar-yellow overdrive that washes out the pattern
-        s_eye.swell_overdrive = ((fast_rand() % 100) < 38);
+        // 50/50 chance of blinding solar-yellow overdrive that washes out the pattern
+        s_eye.swell_overdrive = ((fast_rand() % 100) < 50);
     } else if (s_eye.swell_t > 1.6f) {
         s_eye.swell_t = 0.45f;
     }
