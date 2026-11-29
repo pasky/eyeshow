@@ -64,9 +64,11 @@ typedef struct {
     float vel_y;
 
     uint32_t next_gaze_ms;
+    uint32_t ext_gaze_until_ms; // External gaze hold (Follower touch or future BLE gyro)
     float breathe_phase;
     float swirl_t;
     bool  was_touched;
+    bool  remote_touched;
 
     // Smooth periodic 2x intensity swell envelope
     bool     swell_active;
@@ -447,48 +449,107 @@ uint8_t eye_viktor_get_brightness(void) {
     return s_eye.out_brightness;
 }
 
-void eye_viktor_update(uint32_t dt_ms, uint32_t now_ms, const TouchPoint *touch) {
+void eye_viktor_set_external_gaze(float tx, float ty, uint32_t now_ms) {
+    if (tx > 84.0f)  tx = 84.0f;
+    if (tx < -84.0f) tx = -84.0f;
+    if (ty > 36.0f)  ty = 36.0f;
+    if (ty < -36.0f) ty = -36.0f;
+    s_eye.target_x = tx;
+    s_eye.target_y = ty;
+    s_eye.ext_gaze_until_ms = now_ms + 300;
+    s_eye.next_gaze_ms = now_ms + 2400;
+}
+
+void eye_viktor_export_sync(EyeSyncPacket *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->mode          = (uint8_t)s_eye.mode;
+    out->flags         = (s_eye.swell_active ? 0x01 : 0x00) | (s_eye.was_touched ? 0x02 : 0x00);
+    out->target_x      = s_eye.target_x;
+    out->target_y      = s_eye.target_y;
+    out->swell_t       = s_eye.swell_t;
+    out->swell_val     = s_eye.swell_val;
+    out->swirl_t       = s_eye.swirl_t;
+    out->breathe_phase = s_eye.breathe_phase;
+}
+
+void eye_viktor_apply_sync(const EyeSyncPacket *pkt, uint32_t now_ms) {
+    if (!pkt) return;
+    if (pkt->mode < VIKTOR_MODE_COUNT) {
+        s_eye.mode = (ViktorMode)pkt->mode;
+    }
+    s_eye.target_x       = pkt->target_x;
+    s_eye.target_y       = pkt->target_y;
+    s_eye.swell_active   = (pkt->flags & 0x01) != 0;
+    s_eye.remote_touched = (pkt->flags & 0x02) != 0;
+    s_eye.swell_t        = pkt->swell_t;
+    s_eye.swell_val      = pkt->swell_val;
+    s_eye.next_gaze_ms   = now_ms + 3000;
+    s_eye.next_swell_ms  = now_ms + 12000;
+
+    // Gentle phase-lock on fluid swirl & breathing so dropped packets never cause a jump
+    float d_swirl = pkt->swirl_t - s_eye.swirl_t;
+    if (fabsf(d_swirl) > 0.6f) {
+        s_eye.swirl_t = pkt->swirl_t;
+    } else {
+        s_eye.swirl_t += d_swirl * 0.35f;
+    }
+
+    float d_breath = pkt->breathe_phase - s_eye.breathe_phase;
+    if (d_breath >  3.14159265f) d_breath -= 6.2831853f;
+    if (d_breath < -3.14159265f) d_breath += 6.2831853f;
+    s_eye.breathe_phase = fmodf(s_eye.breathe_phase + d_breath * 0.35f + 6.2831853f, 6.2831853f);
+}
+
+void eye_viktor_update(uint32_t dt_ms, uint32_t now_ms, const TouchPoint *touch, bool is_follower) {
     float dt = (float)dt_ms * 0.001f;
     if (dt > 0.08f) dt = 0.08f;
 
     bool touched = (touch != NULL && touch->pressed);
-    if (touched) {
-        if (!s_eye.was_touched) {
-            start_swell();
-        }
-        float tx = ((float)touch->lx - (float)CX) * 0.55f;
-        float ty = ((float)touch->ly - (float)CY) * 0.42f;
-        if (tx > 84.0f)  tx = 84.0f;
-        if (tx < -84.0f) tx = -84.0f;
-        if (ty > 36.0f)  ty = 36.0f;
-        if (ty < -36.0f) ty = -36.0f;
-        s_eye.target_x = tx;
-        s_eye.target_y = ty;
-        s_eye.next_gaze_ms = now_ms + 2400;
-    } else if (s_eye.mode == VIKTOR_MODE_CENTERED) {
-        s_eye.target_x = 0.0f;
-        s_eye.target_y = 0.0f;
-    } else {
-        if (now_ms >= s_eye.next_gaze_ms) {
-            float max_x = (s_eye.mode == VIKTOR_MODE_ACTIVE_GAZE) ? 60.0f : 24.0f;
-            float max_y = (s_eye.mode == VIKTOR_MODE_ACTIVE_GAZE) ? 22.0f : 10.0f;
+    bool fast_gaze = touched || s_eye.remote_touched || (now_ms < s_eye.ext_gaze_until_ms);
 
-            if ((fast_rand() % 100) < 44) {
-                s_eye.target_x = rand_f(-3.5f, 3.5f);
-                s_eye.target_y = rand_f(-2.0f, 2.0f);
-                s_eye.next_gaze_ms = now_ms + (uint32_t)rand_f(2200.0f, 4800.0f);
-            } else {
-                s_eye.target_x = rand_f(-max_x, max_x);
-                s_eye.target_y = rand_f(-max_y, max_y);
-                s_eye.next_gaze_ms = now_ms + (uint32_t)rand_f(1400.0f, 3400.0f);
+    if (!is_follower) {
+        if (touched) {
+            if (!s_eye.was_touched) {
+                start_swell();
+            }
+            float tx = ((float)touch->lx - (float)CX) * 0.55f;
+            float ty = ((float)touch->ly - (float)CY) * 0.42f;
+            if (tx > 84.0f)  tx = 84.0f;
+            if (tx < -84.0f) tx = -84.0f;
+            if (ty > 36.0f)  ty = 36.0f;
+            if (ty < -36.0f) ty = -36.0f;
+            s_eye.target_x = tx;
+            s_eye.target_y = ty;
+            s_eye.next_gaze_ms = now_ms + 2400;
+        } else if (now_ms < s_eye.ext_gaze_until_ms) {
+            // Hold external gaze target (from Follower touch or future BLE gyro)
+        } else if (s_eye.mode == VIKTOR_MODE_CENTERED) {
+            s_eye.target_x = 0.0f;
+            s_eye.target_y = 0.0f;
+        } else {
+            if (now_ms >= s_eye.next_gaze_ms) {
+                float max_x = (s_eye.mode == VIKTOR_MODE_ACTIVE_GAZE) ? 60.0f : 24.0f;
+                float max_y = (s_eye.mode == VIKTOR_MODE_ACTIVE_GAZE) ? 22.0f : 10.0f;
+
+                if ((fast_rand() % 100) < 44) {
+                    s_eye.target_x = rand_f(-3.5f, 3.5f);
+                    s_eye.target_y = rand_f(-2.0f, 2.0f);
+                    s_eye.next_gaze_ms = now_ms + (uint32_t)rand_f(2200.0f, 4800.0f);
+                } else {
+                    s_eye.target_x = rand_f(-max_x, max_x);
+                    s_eye.target_y = rand_f(-max_y, max_y);
+                    s_eye.next_gaze_ms = now_ms + (uint32_t)rand_f(1400.0f, 3400.0f);
+                }
             }
         }
+        s_eye.remote_touched = false;
     }
     s_eye.was_touched = touched;
 
-    // Smooth calm spring-damped gaze
-    float stiffness = touched ? 95.0f : 30.0f;
-    float damping   = touched ? 17.5f : 11.0f;
+    // Smooth calm spring-damped gaze (runs identically on Leader & Follower!)
+    float stiffness = fast_gaze ? 95.0f : 30.0f;
+    float damping   = fast_gaze ? 17.5f : 11.0f;
     float ax = (s_eye.target_x - s_eye.gaze_x) * stiffness - s_eye.vel_x * damping;
     float ay = (s_eye.target_y - s_eye.gaze_y) * stiffness - s_eye.vel_y * damping;
     s_eye.vel_x += ax * dt;
@@ -497,7 +558,7 @@ void eye_viktor_update(uint32_t dt_ms, uint32_t now_ms, const TouchPoint *touch)
     s_eye.gaze_y += s_eye.vel_y * dt;
 
     // --- Smooth Periodic 2x Intensity Swell ---
-    if (!s_eye.swell_active && now_ms >= s_eye.next_swell_ms) {
+    if (!is_follower && !s_eye.swell_active && now_ms >= s_eye.next_swell_ms) {
         start_swell();
     }
 

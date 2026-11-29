@@ -2,15 +2,20 @@
 #include "board_config.h"
 #include "display_amoled.h"
 #include "touch_ft3168.h"
+#include "sync_espnow.h"
 #include "eye_viktor.h"
 
-static bool s_boot_btn_prev = true;
+static bool     s_boot_btn_prev = true;
 static uint32_t s_boot_btn_debounce_ms = 0;
+static bool     s_touch_prev = false;
 
 static uint32_t s_last_frame_ms = 0;
+static uint32_t s_last_sync_tx_ms = 0;
 static uint32_t s_fps_window_ms = 0;
 static uint32_t s_fps_frames = 0;
-static uint8_t  s_last_brig = 255;
+static uint8_t  s_last_brig = 128;
+
+static constexpr uint32_t SYNC_TX_INTERVAL_MS = 50; // 20 Hz ESP-NOW broadcast
 
 static const char *mode_name(ViktorMode m) {
     switch (m) {
@@ -24,7 +29,7 @@ static const char *mode_name(ViktorMode m) {
 void setup() {
     Serial.begin(115200);
     delay(300);
-    Serial.println("\n=== EyeShow: Arcane Viktor Mask Eye ===");
+    Serial.println("\n=== EyeShow: Arcane Viktor Mask Eye (ESP-NOW Sync) ===");
 
     pinMode(PIN_BOOT_BTN, INPUT_PULLUP);
 
@@ -37,6 +42,7 @@ void setup() {
 
     touch_init();
     eye_viktor_init();
+    sync_init();
 
     // Start at calm resting luminance (~50%), smoothly swelling to 2x periodically
     s_last_brig = eye_viktor_get_brightness();
@@ -44,7 +50,8 @@ void setup() {
 
     s_last_frame_ms = millis();
     s_fps_window_ms = s_last_frame_ms;
-    Serial.printf("[main] Running (mode=%s)\n", mode_name(eye_viktor_get_mode()));
+    Serial.printf("[main] Running (mode=%s, MAC=%s)\n",
+                  mode_name(eye_viktor_get_mode()), sync_get_mac_str());
 }
 
 void loop() {
@@ -52,21 +59,83 @@ void loop() {
     uint32_t dt = now - s_last_frame_ms;
     s_last_frame_ms = now;
 
-    // BOOT button (GPIO 9) cycles gaze modes (subtle-gaze -> centered -> active-gaze)
+    // 1. Check ESP-NOW role & incoming sync packets
+    EyeSyncPacket rx_pkt;
+    if (sync_poll_leader_state(&rx_pkt)) {
+        eye_viktor_apply_sync(&rx_pkt, now);
+    }
+    SyncRole role = sync_get_role(now);
+    bool is_follower = (role == SYNC_ROLE_FOLLOWER);
+
+    bool force_sync_tx = false;
+
+    // Leader: process any forwarded touch/button events from Follower eye
+    if (!is_follower && sync_poll_follower_event(&rx_pkt)) {
+        switch ((SyncMsgType)rx_pkt.msg_type) {
+            case SYNC_MSG_EVENT_SWELL:
+                eye_viktor_trigger_flare();
+                force_sync_tx = true;
+                break;
+            case SYNC_MSG_EVENT_MODE: {
+                ViktorMode next = (ViktorMode)((eye_viktor_get_mode() + 1) % VIKTOR_MODE_COUNT);
+                eye_viktor_set_mode(next);
+                force_sync_tx = true;
+                Serial.printf("[main] Follower cycled mode -> %s\n", mode_name(next));
+                break;
+            }
+            case SYNC_MSG_EVENT_TOUCH:
+                if (rx_pkt.flags & 0x01) {
+                    eye_viktor_trigger_flare();
+                }
+                eye_viktor_set_external_gaze(rx_pkt.target_x, rx_pkt.target_y, now);
+                force_sync_tx = true;
+                break;
+            default:
+                break;
+        }
+    }
+
+    // 2. Poll BOOT button (GPIO 9): cycles gaze mode across BOTH eyes
     bool btn = digitalRead(PIN_BOOT_BTN);
     if (!btn && s_boot_btn_prev && (now - s_boot_btn_debounce_ms > 250)) {
         s_boot_btn_debounce_ms = now;
-        ViktorMode next = (ViktorMode)((eye_viktor_get_mode() + 1) % VIKTOR_MODE_COUNT);
-        eye_viktor_set_mode(next);
-        Serial.printf("[main] Mode -> %s\n", mode_name(next));
+        if (is_follower) {
+            sync_send_event(SYNC_MSG_EVENT_MODE, 0.0f, 0.0f);
+        } else {
+            ViktorMode next = (ViktorMode)((eye_viktor_get_mode() + 1) % VIKTOR_MODE_COUNT);
+            eye_viktor_set_mode(next);
+            force_sync_tx = true;
+            Serial.printf("[main] Mode -> %s\n", mode_name(next));
+        }
     }
     s_boot_btn_prev = btn;
 
-    // Read capacitive touch (drag to aim/align orb, tap for bright flare)
+    // 3. Read capacitive touch
     TouchPoint tp;
     touch_read(&tp);
+    if (tp.pressed) {
+        if (is_follower) {
+            float tx = ((float)tp.lx - (float)(EYE_DISP_W / 2)) * 0.55f;
+            float ty = ((float)tp.ly - (float)(EYE_DISP_H / 2)) * 0.42f;
+            sync_send_event(SYNC_MSG_EVENT_TOUCH, tx, ty, !s_touch_prev ? 0x01 : 0x00);
+        } else if (!s_touch_prev) {
+            force_sync_tx = true;
+        }
+    }
+    s_touch_prev = tp.pressed;
 
-    eye_viktor_update(dt, now, &tp);
+    // 4. Advance eye simulation
+    eye_viktor_update(dt, now, &tp, is_follower);
+
+    // 5. Leader: broadcast authoritative state at 20 Hz (or immediately on input)
+    if (!is_follower && (force_sync_tx || (now - s_last_sync_tx_ms >= SYNC_TX_INTERVAL_MS))) {
+        EyeSyncPacket tx_pkt;
+        eye_viktor_export_sync(&tx_pkt);
+        sync_send_state(&tx_pkt);
+        s_last_sync_tx_ms = now;
+    }
+
+    // 6. Apply smooth AMOLED brightness & stream frame via double-buffered QSPI DMA
     uint8_t brig = eye_viktor_get_brightness();
     if (brig != s_last_brig) {
         display_set_brightness(brig);
@@ -74,13 +143,18 @@ void loop() {
     }
     display_render_frame(eye_viktor_render_strip, NULL);
 
-    // Periodic FPS telemetry on USB Serial
+    // 7. Periodic telemetry on USB Serial
     s_fps_frames++;
     if (now - s_fps_window_ms >= 3000) {
         float fps = (float)s_fps_frames * 1000.0f / (float)(now - s_fps_window_ms);
-        Serial.printf("[main] %.1f FPS | mode=%s | touch=%d (%d,%d)\n",
-                      fps, mode_name(eye_viktor_get_mode()),
-                      tp.pressed ? 1 : 0, tp.lx, tp.ly);
+        Serial.printf("[main] %.1f FPS | %s | mode=%s | brig=%u | tx=%lu rx=%lu | touch=%d\n",
+                      fps,
+                      is_follower ? "FOLLOWER" : "LEADER",
+                      mode_name(eye_viktor_get_mode()),
+                      (unsigned)s_last_brig,
+                      (unsigned long)sync_get_tx_count(),
+                      (unsigned long)sync_get_rx_count(),
+                      tp.pressed ? 1 : 0);
         s_fps_frames = 0;
         s_fps_window_ms = now;
     }
