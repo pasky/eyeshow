@@ -1,5 +1,8 @@
-#include "eye_viktor.h"
 #include "board_config.h"
+
+#if EYE_TARGET_VIKTOR
+
+#include "eye_viktor.h"
 #include "display_amoled.h"
 
 #include <math.h>
@@ -829,3 +832,5 @@ void eye_viktor_render_strip(uint16_t *buf, int py_start, int strip_h, void *ctx
         }
     }
 }
+
+#endif // EYE_TARGET_VIKTOR

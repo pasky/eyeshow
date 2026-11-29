@@ -14,6 +14,7 @@ typedef void (*StripRenderFn)(uint16_t *buf, int py_start, int strip_h, void *ct
 bool display_init(void);
 void display_set_brightness(uint8_t level);
 void display_render_frame(StripRenderFn render_fn, void *ctx);
+void display_get_last_stats(uint32_t *cpu_us, uint32_t *dma_us, uint32_t *timeouts);
 
 // Convert 8-bit RGB to byte-swapped (big-endian) RGB565 for CO5300/SH8601 QSPI
 static inline uint16_t rgb565_be(uint8_t r, uint8_t g, uint8_t b) {

@@ -1,3 +1,7 @@
+#include "board_config.h"
+
+#if EYE_TARGET_VIKTOR
+
 #include "sync_espnow.h"
 
 #include <Arduino.h>
@@ -202,3 +206,5 @@ uint32_t sync_get_rx_count(void) {
 uint32_t sync_get_tx_count(void) {
     return s_tx_count;
 }
+
+#endif // EYE_TARGET_VIKTOR

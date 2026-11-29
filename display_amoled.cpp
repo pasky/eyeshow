@@ -19,17 +19,22 @@ static esp_lcd_panel_handle_t s_panel_handle = NULL;
 static SemaphoreHandle_t s_dma_done_sem = NULL;
 static uint16_t *s_strip_buf[2] = {NULL, NULL};
 static bool s_dma_in_flight = false;
+static uint32_t s_last_cpu_us = 0;
+static uint32_t s_last_dma_us = 0;
+static uint32_t s_dma_timeouts = 0;
 
 static const uint8_t s_cmd_00[] = {0x00};
 static const uint8_t s_cmd_80[] = {0x80};
 static const uint8_t s_cmd_20[] = {0x20};
 static const uint8_t s_cmd_ff[] = {0xFF};
 
-// Verified Waveshare ESP32-C6-Touch-AMOLED-1.64 (CO5300) init sequence
+// Verified Waveshare ESP32-C6-Touch-AMOLED (CO5300) init sequence
 static const sh8601_lcd_init_cmd_t s_lcd_init_cmds[] = {
     {0x11, s_cmd_00, 0, 80},   // Sleep Out
     {0xC4, s_cmd_80, 1, 0},    // Set SPI mode / QSPI write
+#if BOARD_WAVESHARE_C6_AMOLED_1_64
     {0x35, s_cmd_00, 1, 0},    // Tearing Effect Line ON
+#endif
     {0x53, s_cmd_20, 1, 1},    // CTRL Display
     {0x63, s_cmd_ff, 1, 1},    // HBM brightness
     {0x51, s_cmd_00, 1, 1},    // Initial brightness = 0
@@ -130,8 +135,8 @@ bool display_init(void) {
     esp_lcd_panel_disp_on_off(s_panel_handle, true);
 
     s_dma_in_flight = false;
-    Serial.printf("[display] AMOLED initialized (%dx%d physical, %dx%d landscape)\n",
-                  PANEL_PHYS_W, PANEL_PHYS_H, EYE_DISP_W, EYE_DISP_H);
+    Serial.printf("[display] AMOLED initialized (%dx%d physical, %dx%d logical, x_gap=0x%02x)\n",
+                  PANEL_PHYS_W, PANEL_PHYS_H, EYE_DISP_W, EYE_DISP_H, PANEL_X_GAP);
     return true;
 }
 
@@ -145,9 +150,17 @@ void display_set_brightness(uint8_t level) {
     esp_lcd_panel_io_tx_param(s_io_handle, lcd_cmd, &level, 1);
 }
 
+void display_get_last_stats(uint32_t *cpu_us, uint32_t *dma_us, uint32_t *timeouts) {
+    if (cpu_us)   *cpu_us   = s_last_cpu_us;
+    if (dma_us)   *dma_us   = s_last_dma_us;
+    if (timeouts) *timeouts = s_dma_timeouts;
+}
+
 void display_render_frame(StripRenderFn render_fn, void *ctx) {
     if (!s_panel_handle || !render_fn) return;
 
+    uint32_t cpu_acc = 0;
+    uint32_t dma_acc = 0;
     int cur = 0;
     for (int py = 0; py < PANEL_PHYS_H; py += PANEL_STRIP_H) {
         int h = PANEL_STRIP_H;
@@ -156,22 +169,34 @@ void display_render_frame(StripRenderFn render_fn, void *ctx) {
         }
 
         // Render into inactive buffer while DMA may still be sending the previous strip
+        uint32_t tc0 = micros();
         render_fn(s_strip_buf[cur], py, h, ctx);
+        cpu_acc += (micros() - tc0);
 
         // Wait for previous DMA transfer before issuing next QSPI transaction
+        uint32_t td0 = micros();
         if (s_dma_in_flight) {
-            xSemaphoreTake(s_dma_done_sem, pdMS_TO_TICKS(100));
+            if (xSemaphoreTake(s_dma_done_sem, pdMS_TO_TICKS(100)) != pdTRUE) {
+                s_dma_timeouts++;
+            }
             s_dma_in_flight = false;
         }
 
         esp_lcd_panel_draw_bitmap(s_panel_handle, 0, py, PANEL_PHYS_W, py + h, s_strip_buf[cur]);
+        dma_acc += (micros() - td0);
         s_dma_in_flight = true;
         cur ^= 1;
     }
 
     // Wait for final strip of frame to finish so brightness/state ops are safe
     if (s_dma_in_flight) {
-        xSemaphoreTake(s_dma_done_sem, pdMS_TO_TICKS(100));
+        uint32_t td0 = micros();
+        if (xSemaphoreTake(s_dma_done_sem, pdMS_TO_TICKS(100)) != pdTRUE) {
+            s_dma_timeouts++;
+        }
+        dma_acc += (micros() - td0);
         s_dma_in_flight = false;
     }
+    s_last_cpu_us = cpu_acc;
+    s_last_dma_us = dma_acc;
 }

@@ -2,19 +2,28 @@
 #include "board_config.h"
 #include "display_amoled.h"
 #include "touch_ft3168.h"
+
+#if EYE_TARGET_VIKTOR
 #include "sync_espnow.h"
 #include "eye_viktor.h"
+#elif EYE_TARGET_VELKOZ
+#include "eye_velkoz.h"
+#endif
 
 static bool     s_boot_btn_prev = true;
 static uint32_t s_boot_btn_debounce_ms = 0;
-static bool     s_touch_prev = false;
 
 static uint32_t s_last_frame_ms = 0;
-static uint32_t s_last_sync_tx_ms = 0;
 static uint32_t s_fps_window_ms = 0;
 static uint32_t s_fps_frames = 0;
+static float    s_prev_fps = 0.0f;
+static uint32_t s_min_cpu_us = 0xFFFFFFFFu;
+static uint32_t s_prev_min_cpu_us = 0;
 static uint8_t  s_last_brig = 128;
 
+#if EYE_TARGET_VIKTOR
+static bool     s_touch_prev = false;
+static uint32_t s_last_sync_tx_ms = 0;
 static constexpr uint32_t SYNC_TX_INTERVAL_MS = 50; // 20 Hz ESP-NOW broadcast
 
 static const char *mode_name(ViktorMode m) {
@@ -25,11 +34,26 @@ static const char *mode_name(ViktorMode m) {
         default: return "unknown";
     }
 }
+#elif EYE_TARGET_VELKOZ
+static const char *mode_name(VelkozMode m) {
+    switch (m) {
+        case VELKOZ_MODE_SCANNING: return "scanning";
+        case VELKOZ_MODE_CENTERED: return "centered";
+        case VELKOZ_MODE_FRENZY:   return "frenzy";
+        default: return "unknown";
+    }
+}
+#endif
 
 void setup() {
     Serial.begin(115200);
     delay(300);
+
+#if EYE_TARGET_VIKTOR
     Serial.println("\n=== EyeShow: Arcane Viktor Mask Eye (ESP-NOW Sync) ===");
+#elif EYE_TARGET_VELKOZ
+    Serial.println("\n=== EyeShow: Vel'Koz, the Eye of the Void (1.43-B Round AMOLED) ===");
+#endif
 
     pinMode(PIN_BOOT_BTN, INPUT_PULLUP);
 
@@ -41,6 +65,8 @@ void setup() {
     }
 
     touch_init();
+
+#if EYE_TARGET_VIKTOR
     eye_viktor_init();
     sync_init();
 
@@ -52,6 +78,17 @@ void setup() {
     s_fps_window_ms = s_last_frame_ms;
     Serial.printf("[main] Running (mode=%s, MAC=%s)\n",
                   mode_name(eye_viktor_get_mode()), sync_get_mac_str());
+#elif EYE_TARGET_VELKOZ
+    eye_velkoz_init();
+
+    s_last_brig = eye_velkoz_get_brightness();
+    display_set_brightness(s_last_brig);
+
+    s_last_frame_ms = millis();
+    s_fps_window_ms = s_last_frame_ms;
+    Serial.printf("[main] Running (mode=%s, 466x466 round)\n",
+                  mode_name(eye_velkoz_get_mode()));
+#endif
 }
 
 void loop() {
@@ -59,6 +96,7 @@ void loop() {
     uint32_t dt = now - s_last_frame_ms;
     s_last_frame_ms = now;
 
+#if EYE_TARGET_VIKTOR
     // 1. Check ESP-NOW role & incoming sync packets
     EyeSyncPacket rx_pkt;
     if (sync_poll_leader_state(&rx_pkt)) {
@@ -158,4 +196,57 @@ void loop() {
         s_fps_frames = 0;
         s_fps_window_ms = now;
     }
+
+#elif EYE_TARGET_VELKOZ
+    // 1. Poll BOOT button (GPIO 9): cycles Vel'Koz mode (scanning -> centered -> frenzy)
+    bool btn = digitalRead(PIN_BOOT_BTN);
+    if (!btn && s_boot_btn_prev && (now - s_boot_btn_debounce_ms > 250)) {
+        s_boot_btn_debounce_ms = now;
+        VelkozMode next = (VelkozMode)((eye_velkoz_get_mode() + 1) % VELKOZ_MODE_COUNT);
+        eye_velkoz_set_mode(next);
+        Serial.printf("[main] Vel'Koz mode -> %s\n", mode_name(next));
+    }
+    s_boot_btn_prev = btn;
+
+    // 2. Read capacitive touch (FT6146 on 1.43-B round glass)
+    TouchPoint tp;
+    touch_read(&tp);
+
+    // 3. Advance 3D Void eye simulation
+    eye_velkoz_update(dt, now, &tp);
+
+    // 4. Apply smooth AMOLED brightness & stream frame via double-buffered QSPI DMA
+    uint8_t brig = eye_velkoz_get_brightness();
+    if (brig != s_last_brig) {
+        display_set_brightness(brig);
+        s_last_brig = brig;
+    }
+    display_render_frame(eye_velkoz_render_strip, NULL);
+
+    // 5. Periodic telemetry on USB Serial (tracks previous unthrottled window too!)
+    s_fps_frames++;
+    {
+        uint32_t c_us = 0;
+        display_get_last_stats(&c_us, NULL, NULL);
+        if (c_us < s_min_cpu_us) s_min_cpu_us = c_us;
+    }
+    if (now - s_fps_window_ms >= 3000) {
+        float fps = (float)s_fps_frames * 1000.0f / (float)(now - s_fps_window_ms);
+        uint32_t cpu_us = 0, dma_us = 0, dma_to = 0;
+        display_get_last_stats(&cpu_us, &dma_us, &dma_to);
+        Serial.printf("[main] %.1f FPS (prev=%.1f FPS, min_cpu=%.1fms) | mode=%s | brig=%u | cpu=%.1fms dma=%.1fms\n",
+                      fps,
+                      s_prev_fps,
+                      (float)s_prev_min_cpu_us * 0.001f,
+                      mode_name(eye_velkoz_get_mode()),
+                      (unsigned)s_last_brig,
+                      (float)cpu_us * 0.001f,
+                      (float)dma_us * 0.001f);
+        s_prev_fps = fps;
+        s_prev_min_cpu_us = s_min_cpu_us;
+        s_min_cpu_us = 0xFFFFFFFFu;
+        s_fps_frames = 0;
+        s_fps_window_ms = now;
+    }
+#endif
 }
