@@ -72,6 +72,7 @@ typedef struct {
 
     // Smooth periodic 2x intensity swell envelope
     bool     swell_active;
+    bool     swell_overdrive;   // Occasional blinding solar-yellow blaze that washes out pattern
     float    swell_t;
     float    swell_val;         // 0.0 .. 1.0
     uint32_t next_swell_ms;
@@ -92,6 +93,7 @@ typedef struct {
     int opal_phase;
     int energy_boost;
     int swell_i;                // 0..255
+    int overdrive_i;            // 0..255 (washes pattern out into pure blazing solar yellow-white)
 } ViktorEyeState;
 
 static ViktorEyeState s_eye;
@@ -393,14 +395,14 @@ static void build_luts(void) {
     }
 }
 
-static void build_halo_profile(float swell) {
-    float mult = 0.88f + 0.34f * swell;
+static void build_halo_profile(float swell, float overdrive) {
+    float mult = 0.88f + 0.34f * swell + 0.38f * overdrive;
     for (int i = 0; i <= HALO_R2_SPAN; i++) {
         float rf = sqrtf((float)(ORB_R2 + (i << 6)));
         float u = (rf - (float)ORB_R) / (float)(HALO_R - ORB_R);
         float falloff = 1.0f - u;
         if (falloff < 0.0f) falloff = 0.0f;
-        float lum = 108.0f * powf(falloff, 2.25f) * mult;
+        float lum = 108.0f * powf(falloff, 2.25f - 0.35f * overdrive) * mult;
         if (u >= 0.96f) lum = 0.0f;
         int idx = (int)(lum + 0.5f);
         if (idx > 127) idx = 127;
@@ -413,6 +415,8 @@ static void start_swell(void) {
     if (!s_eye.swell_active) {
         s_eye.swell_active = true;
         s_eye.swell_t = 0.0f;
+        // ~38% of blazes go into blinding solar-yellow overdrive that washes out the pattern
+        s_eye.swell_overdrive = ((fast_rand() % 100) < 38);
     } else if (s_eye.swell_t > 1.6f) {
         s_eye.swell_t = 0.45f;
     }
@@ -425,7 +429,7 @@ void eye_viktor_init(void) {
     s_eye.next_gaze_ms = 2200;
     s_eye.next_swell_ms = 4500;
     s_eye.out_brightness = 128;
-    build_halo_profile(0.0f);
+    build_halo_profile(0.0f, 0.0f);
 }
 
 void eye_viktor_set_mode(ViktorMode mode) {
@@ -464,7 +468,9 @@ void eye_viktor_export_sync(EyeSyncPacket *out) {
     if (!out) return;
     memset(out, 0, sizeof(*out));
     out->mode          = (uint8_t)s_eye.mode;
-    out->flags         = (s_eye.swell_active ? 0x01 : 0x00) | (s_eye.was_touched ? 0x02 : 0x00);
+    out->flags         = (s_eye.swell_active    ? 0x01 : 0x00)
+                       | (s_eye.was_touched     ? 0x02 : 0x00)
+                       | (s_eye.swell_overdrive ? 0x04 : 0x00);
     out->target_x      = s_eye.target_x;
     out->target_y      = s_eye.target_y;
     out->swell_t       = s_eye.swell_t;
@@ -478,10 +484,11 @@ void eye_viktor_apply_sync(const EyeSyncPacket *pkt, uint32_t now_ms) {
     if (pkt->mode < VIKTOR_MODE_COUNT) {
         s_eye.mode = (ViktorMode)pkt->mode;
     }
-    s_eye.target_x       = pkt->target_x;
-    s_eye.target_y       = pkt->target_y;
-    s_eye.swell_active   = (pkt->flags & 0x01) != 0;
-    s_eye.remote_touched = (pkt->flags & 0x02) != 0;
+    s_eye.target_x        = pkt->target_x;
+    s_eye.target_y        = pkt->target_y;
+    s_eye.swell_active    = (pkt->flags & 0x01) != 0;
+    s_eye.remote_touched  = (pkt->flags & 0x02) != 0;
+    s_eye.swell_overdrive = (pkt->flags & 0x04) != 0;
     s_eye.swell_t        = pkt->swell_t;
     s_eye.swell_val      = pkt->swell_val;
     s_eye.next_gaze_ms   = now_ms + 3000;
@@ -591,7 +598,11 @@ void eye_viktor_update(uint32_t dt_ms, uint32_t now_ms, const TouchPoint *touch,
     if (brig < 115.0f) brig = 115.0f;
     s_eye.out_brightness = (uint8_t)(brig + 0.5f);
 
-    build_halo_profile(s_eye.swell_val);
+    float overdrive = s_eye.swell_overdrive
+        ? smoothstep01((s_eye.swell_val - 0.12f) / 0.88f)
+        : 0.0f;
+
+    build_halo_profile(s_eye.swell_val, overdrive);
 
     float flow_speed = 1.0f + s_eye.swell_val * 1.6f;
     s_eye.swirl_t += dt * flow_speed;
@@ -612,8 +623,9 @@ void eye_viktor_update(uint32_t dt_ms, uint32_t now_ms, const TouchPoint *touch,
     s_eye.sin_a = (int)(sinf(ang) * 128.0f);
 
     s_eye.opal_phase   = ((int)(s_eye.swirl_t * 7.0f)) & 255;
-    s_eye.energy_boost = (int)(-6.0f + 4.0f * micro_breath + 36.0f * s_eye.swell_val);
+    s_eye.energy_boost = (int)(-6.0f + 4.0f * micro_breath + 36.0f * s_eye.swell_val + 88.0f * overdrive);
     s_eye.swell_i      = clamp_u8((int)(s_eye.swell_val * 255.0f));
+    s_eye.overdrive_i  = clamp_u8((int)(overdrive * 255.0f));
 }
 
 // ============================================================================
@@ -635,12 +647,18 @@ void eye_viktor_render_strip(uint16_t *buf, int py_start, int strip_h, void *ctx
     const int oph   = s_eye.opal_phase;
     const int boost = s_eye.energy_boost;
     const int swell = s_eye.swell_i;
+    const int ovd   = s_eye.overdrive_i;
+    // Pattern visibility fades smoothly from 256 -> ~20 during blinding solar overdrive!
+    const int pat_vis = 256 - ((ovd * 236) >> 8);
 
     // Arcane Anomaly colors (from the Wild Rune / Anomaly reference)
     const uint16_t rim_ice_be       = rgb565_be(182, 224, 255); // Crisp cool ice-blue glass sheen
+    const uint16_t rim_solar_be     = rgb565_be(255, 240, 140); // Blazing golden rim during overdrive
+    const uint16_t rim_col_be       = blend_be_16(rim_ice_be, rim_solar_be, ovd >> 4);
     const uint16_t anomaly_void_be  = rgb565_be(42,  40,  78);  // Smooth slate-indigo Anomaly webbing
     const uint16_t anomaly_blue_be  = rgb565_be(78,  190, 255); // Electric Arcane sky-blue rim
     const uint16_t anomaly_pink_be  = rgb565_be(255, 72,  184); // Vivid Arcane fuchsia-magenta rim
+    const uint16_t solar_wash_be    = rgb565_be(255, 232, 82);  // Pure radiant solar yellow wash
 
     for (int row = 0; row < strip_h; row++) {
         const int lx = py_start + row;
@@ -718,31 +736,28 @@ void eye_viktor_render_strip(uint16_t *buf, int py_start, int strip_h, void *ctx
             int cr2 = cdx * cdx + cdy * cdy;
             int crh = (cr2 < ORB_R2) ? s_r_half_lut[cr2] : ORB_HALF;
 
-            // Smooth golden flow + luminous round bubble pockets inside the orb
+            // Smooth golden flow + luminous round bubble pockets (softens out during overdrive blaze)
             int bubble_glow = (m_field > 110) ? ((m_field - 110) >> 3) : 0;
-            int swirl_delta = (((n1 - 128) * 5) >> 4) + bubble_glow;
+            int swirl_delta = ((((n1 - 128) * 5) >> 4) + bubble_glow);
+            swirl_delta = (swirl_delta * pat_vis) >> 8;
             int lum = (int)s_core_base[crh] + swirl_delta + boost;
 
             uint16_t col = s_fire_pal[clamp_u8(lum)];
 
-            // 4. Rich Ice-Blue / Pearl / Rose-Magenta Opalescent Glass Crescent (ZERO green!)
-            int opal_w = s_opal_mask[rh];
+            // 4. Rich Ice-Blue / Pearl / Rose-Magenta Opalescent Glass Crescent (fades out on overdrive)
+            int opal_w = (s_opal_mask[rh] * pat_vis) >> 8;
             if (opal_w > 6) {
-                // Strongest along the lower-left glass curve (-dx + dy > 0), matching ref #1!
                 int hemi = 116 + ((-dx * 5 + dy * 7) >> 3);
                 if (hemi < 32)  hemi = 32;
                 if (hemi > 255) hemi = 255;
 
-                // Blue-dominant iridescent band (cerulean -> electric ice-blue -> pearl -> rose glint)
                 int film_idx = (oph + (rh * 2) + ((dx - dy) >> 1) + (m_hue >> 2)) & 255;
                 uint16_t opal_col = s_opal_pal[film_idx];
 
-                // Luminous screen lift prevents yellow+blue from ever turning green!
                 int lift_a = (opal_w * hemi) >> 12;
                 if (lift_a > 12) lift_a = 12;
                 col = screen_be_16(col, opal_col, lift_a);
 
-                // Clean sky-blue/pearl refraction tint
                 int tint_a = (opal_w * hemi * (120 + (n1 >> 1))) >> 20;
                 if (tint_a > 12) tint_a = 12;
                 if (tint_a > 0) {
@@ -750,38 +765,30 @@ void eye_viktor_render_strip(uint16_t *buf, int py_start, int strip_h, void *ctx
                 }
             }
 
-            // 5. Skilful Organic Metaball Arcane Anomaly Corruption!
-            //    Smooth, rounded liquid-bubble pockets & delicate slate-indigo webbing
-            //    rimmed with crisp electric sky-blue & Arcane magenta-pink!
-            //    Localized in drifting organic patches (where n1 > 112), never noisy or cracked!
-            int corr_w = s_corrupt_mask[rh];
+            // 5. Skilful Organic Metaball Arcane Anomaly Corruption (drowned out by pure yellow on overdrive)
+            int corr_w = (s_corrupt_mask[rh] * pat_vis) >> 8;
             if (corr_w > 12) {
                 int cluster = n1 - 108 + (swell >> 3);
                 if (cluster > 0) {
                     if (cluster > 155) cluster = 155;
-                    int strength = (corr_w * cluster) >> 8; // 0..155
+                    int strength = (corr_w * cluster) >> 8;
 
                     if (m_field < 74) {
-                        // Smooth liquid slate-indigo Anomaly webbing between round bubbles!
-                        // Softly feathered edge (74 -> 30) so it looks velvety & liquid, never jagged
-                        int depth = 74 - m_field; // 1..74
+                        int depth = 74 - m_field;
                         if (depth > 48) depth = 48;
-                        int va = (depth * strength) >> 9; // ~0..11
+                        int va = (depth * strength) >> 9;
                         if (va > 10) va = 10;
                         if (va > 0) {
                             col = blend_be_16(col, anomaly_void_be, va);
                         }
                     } else if (m_field < 126) {
-                        // Smooth glowing prismatic meniscus hugging the round Anomaly bubbles:
-                        // peaks right at m_field == 96, alternating electric sky-blue & Arcane magenta!
                         int d_rim = m_field - 96;
                         if (d_rim < 0) d_rim = -d_rim;
-                        int rim_b = 30 - d_rim; // 0..30 smooth bell
+                        int rim_b = 30 - d_rim;
                         if (rim_b > 0) {
-                            int pa = (rim_b * strength) >> 8; // ~0..12
+                            int pa = (rim_b * strength) >> 8;
                             if (pa > 12) pa = 12;
                             if (pa > 0) {
-                                // Primarily electric sky-blue with vivid Arcane magenta-pink pockets!
                                 bool is_pink = (((m_hue + oph) & 255) > 168);
                                 uint16_t prism_col = is_pink ? anomaly_pink_be : anomaly_blue_be;
                                 col = blend_be_16(col, prism_col, pa);
@@ -791,7 +798,17 @@ void eye_viktor_render_strip(uint16_t *buf, int py_start, int strip_h, void *ctx
                 }
             }
 
-            // 6. Soft translucent ice-blue/pearl glass edge sheen
+            // During blinding overdrive blaze, smoothly wash the orb into pure radiant solar yellow
+            // (ramps smoothly from incandescent white heart outward, zero hard ring!)
+            if (ovd > 16 && rh > 42) {
+                int r_fade = (rh < 106) ? (rh - 42) : 64; // 0..64 smooth ramp
+                int wash_a = (ovd * r_fade * 12) >> 14;   // 0..12
+                if (wash_a > 0) {
+                    col = blend_be_16(col, solar_wash_be, wash_a);
+                }
+            }
+
+            // 6. Soft translucent glass edge sheen (shifts ice-pearl -> glowing gold on overdrive)
             int rim_w = s_rim_weight[rh];
             if (rim_w > 8) {
                 int rim_dir = 148 + ((-dx * 3 + dy * 2) >> 2);
@@ -799,7 +816,7 @@ void eye_viktor_render_strip(uint16_t *buf, int py_start, int strip_h, void *ctx
                 if (rim_dir > 255) rim_dir = 255;
                 int ra = (rim_w * rim_dir) >> 12;
                 if (ra > 10) ra = 10;
-                col = blend_be_16(col, rim_ice_be, ra);
+                col = blend_be_16(col, rim_col_be, ra);
             }
 
             // 7. Seamless feathered blend into the warm amber outer halo
